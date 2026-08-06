@@ -70,7 +70,7 @@ func (w *watcher) getServicesByPrefix() ([]gsvc.Service, error) {
 	prefix := strings.Trim(strings.ReplaceAll(w.prefix, "/", "-"), "-")
 	serviceNamePath := path.Join(w.nameSpace, prefix)
 	instances, err, _ := w.group.Do(serviceNamePath, func() (any, error) {
-		servicesID, _, err := w.conn.Children(serviceNamePath)
+		serviceNames, _, err := w.conn.Children(serviceNamePath)
 		if err != nil {
 			return nil, gerror.Wrapf(
 				err,
@@ -78,32 +78,46 @@ func (w *watcher) getServicesByPrefix() ([]gsvc.Service, error) {
 				serviceNamePath,
 			)
 		}
-		items := make([]gsvc.Service, 0, len(servicesID))
-		for _, service := range servicesID {
-			servicePath := path.Join(serviceNamePath, service)
-			byteData, _, err := w.conn.Get(servicePath)
+		items := make([]gsvc.Service, 0)
+		for _, svcName := range serviceNames {
+			servicePath := path.Join(serviceNamePath, svcName)
+			// Each service name is a persistent parent node.
+			// List its children (sequential ephemeral instances) to find
+			// all running instances of this service.
+			instanceIDs, _, err := w.conn.Children(servicePath)
 			if err != nil {
 				return nil, gerror.Wrapf(
 					err,
-					"Error with node data which name is %s",
+					"Error with search the children node under %s",
 					servicePath,
 				)
 			}
-			item, err := unmarshal(byteData)
-			if err != nil {
-				return nil, gerror.Wrapf(
-					err,
-					"Error with unmarshal node data to Content",
-				)
+			for _, instanceID := range instanceIDs {
+				instancePath := path.Join(servicePath, instanceID)
+				byteData, _, err := w.conn.Get(instancePath)
+				if err != nil {
+					return nil, gerror.Wrapf(
+						err,
+						"Error with node data which name is %s",
+						instancePath,
+					)
+				}
+				item, err := unmarshal(byteData)
+				if err != nil {
+					return nil, gerror.Wrapf(
+						err,
+						"Error with unmarshal node data to Content",
+					)
+				}
+				svc, err := gsvc.NewServiceWithKV(item.Key, item.Value)
+				if err != nil {
+					return nil, gerror.Wrapf(
+						err,
+						"Error with new service with KV in Content",
+					)
+				}
+				items = append(items, svc)
 			}
-			svc, err := gsvc.NewServiceWithKV(item.Key, item.Value)
-			if err != nil {
-				return nil, gerror.Wrapf(
-					err,
-					"Error with new service with KV in Content",
-				)
-			}
-			items = append(items, svc)
 		}
 		return items, nil
 	})

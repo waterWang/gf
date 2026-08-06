@@ -8,6 +8,7 @@
 package zookeeper
 
 import (
+	"sync"
 	"time"
 
 	"github.com/go-zookeeper/zk"
@@ -49,9 +50,10 @@ func WithDigestACL(user string, password string) Option {
 
 // Registry is consul registry
 type Registry struct {
-	opts  *options
-	conn  *zk.Conn
-	group singleflight.Group
+	opts      *options
+	conn      *zk.Conn
+	group     singleflight.Group
+	instances sync.Map // key: serviceKey, value: instancePath for Deregister
 }
 
 func New(address []string, opts ...Option) *Registry {

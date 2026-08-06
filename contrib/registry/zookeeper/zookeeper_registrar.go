@@ -51,25 +51,64 @@ func (r *Registry) Register(_ context.Context, service gsvc.Service) (gsvc.Servi
 			"Error with marshal Content to Json string",
 		)
 	}
+
+	// Create a persistent parent node for the service name.
+	// Each instance creates a sequential ephemeral child under this node,
+	// allowing multiple instances of the same service to coexist.
 	servicePath := path.Join(servicePrefixPath, service.GetName())
-	if err = r.ensureName(servicePath, data, zk.FlagEphemeral); err != nil {
+	if err = r.ensureName(servicePath, []byte(""), 0); err != nil {
 		return service, gerror.Wrapf(
 			err,
 			"Error Creat node which name is %s",
 			servicePath,
 		)
 	}
-	go r.reRegister(servicePath, data)
+
+	// Create a sequential ephemeral child for this instance.
+	// Using FlagSequence ensures each instance gets a unique path
+	// (e.g., /namespace/prefix/ServiceName/instance-0000000001).
+	// The ephemeral flag guarantees cleanup when the session disconnects.
+	instancePath := servicePath + "/instance-"
+	var createdPath string
+	if len(r.opts.user) > 0 && len(r.opts.password) > 0 {
+		createdPath, err = r.conn.Create(
+			instancePath, data, zk.FlagEphemeral|zk.FlagSequence,
+			zk.DigestACL(zk.PermAll, r.opts.user, r.opts.password),
+		)
+	} else {
+		createdPath, err = r.conn.Create(
+			instancePath, data, zk.FlagEphemeral|zk.FlagSequence,
+			zk.WorldACL(zk.PermAll),
+		)
+	}
+	if err != nil {
+		return service, gerror.Wrapf(
+			err,
+			"Error with create instance node under %s",
+			servicePath,
+		)
+	}
+
+	// Track the instance path for graceful deregistration.
+	r.instances.Store(service.GetKey(), createdPath)
+
+	go r.reRegister(servicePath, service.GetKey(), data)
 	return service, nil
 }
 
 // Deregister off-lines and removes `service` from the Registry.
 func (r *Registry) Deregister(ctx context.Context, service gsvc.Service) error {
+	v, ok := r.instances.Load(service.GetKey())
+	if !ok {
+		// Instance not found, nothing to deregister.
+		return nil
+	}
+	r.instances.Delete(service.GetKey())
+	instancePath := v.(string)
+
 	ch := make(chan error, 1)
-	prefix := strings.Trim(strings.ReplaceAll(service.GetPrefix(), "/", "-"), "-")
-	servicePath := path.Join(r.opts.namespace, prefix, service.GetName())
 	go func() {
-		err := r.conn.Delete(servicePath, -1)
+		err := r.conn.Delete(instancePath, -1)
 		ch <- err
 	}()
 	var err error
@@ -79,31 +118,22 @@ func (r *Registry) Deregister(ctx context.Context, service gsvc.Service) error {
 	case err = <-ch:
 	}
 	return gerror.Wrapf(err,
-		"Error with deregister service:%s",
-		service.GetName(),
+		"Error with deregister instance:%s",
+		instancePath,
 	)
 }
 
-// ensureName ensure node exists, if not exist, create and set data
+// ensureName ensure node exists, if not exist, create and set data.
+// Unlike the earlier version, it no longer removes ephemeral nodes that
+// conflict — the caller should use sequential children for multi-instance
+// support.
 func (r *Registry) ensureName(path string, data []byte, flags int32) error {
-	exists, stat, err := r.conn.Exists(path)
+	exists, _, err := r.conn.Exists(path)
 	if err != nil {
 		return gerror.Wrapf(err,
 			"Error with check node exist which name is %s",
 			path,
 		)
-	}
-	// ephemeral nodes handling after restart
-	// fixes a race condition if the server crashes without using CreateProtectedEphemeralSequential()
-	if flags&zk.FlagEphemeral == zk.FlagEphemeral {
-		err = r.conn.Delete(path, stat.Version)
-		if err != nil && err != zk.ErrNoNode {
-			return gerror.Wrapf(err,
-				"Error with delete node which name is %s",
-				path,
-			)
-		}
-		exists = false
 	}
 	if !exists {
 		if len(r.opts.user) > 0 && len(r.opts.password) > 0 {
@@ -121,8 +151,11 @@ func (r *Registry) ensureName(path string, data []byte, flags int32) error {
 	return nil
 }
 
-// reRegister re-register data node info when bad connection recovered
-func (r *Registry) reRegister(path string, data []byte) {
+// reRegister re-registers instance data when the ZK session is re-established.
+// After a session change, the old ephemeral child is gone (ZooKeeper removes
+// it automatically), so a new sequential child is created under the same
+// service parent path.
+func (r *Registry) reRegister(servicePath, serviceKey string, data []byte) {
 	sessionID := r.conn.SessionID()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -130,10 +163,16 @@ func (r *Registry) reRegister(path string, data []byte) {
 		cur := r.conn.SessionID()
 		// sessionID changed
 		if cur > 0 && sessionID != cur {
-			// re-ensureName
-			if err := r.ensureName(path, data, zk.FlagEphemeral); err != nil {
+			instancePath := servicePath + "/instance-"
+			createdPath, err := r.conn.Create(
+				instancePath, data, zk.FlagEphemeral|zk.FlagSequence,
+				zk.WorldACL(zk.PermAll),
+			)
+			if err != nil {
 				return
 			}
+			// Update the stored path for future deregistration.
+			r.instances.Store(serviceKey, createdPath)
 			sessionID = cur
 		}
 	}
